@@ -490,6 +490,27 @@ return t;
 For I/O-bound work, virtual threads remove the need to size the pool at all, because you can create one per task. The limit moves to the downstream resource (for example, DB connections).
 With virtual threads based executor service, limit the number of tasks based on limitations of other parts. Something like semaphore cna be used for this.
 
+#### CompletableFuture
+
+Why it exists: Future.get() blocks. If we need the result of task A to start task B, we must wait in get(), which holds a thread idle. 
+CompletableFuture lets us say "when A finishes, do B with its result" without blocking a thread in between.
+Its idea in one line: we describe a chain of steps, and each step runs when the previous one completes.
+
+Step by step:
+
+- Starting a task: supplyAsync and runAsync
+- Chaining: thenApply, thenAccept, thenCompose
+- Combining two results: thenCombine, allOf
+- Error handling: exceptionally, handle
+- Which thread runs each step, and which pool (a common trap)
+
+If we call CompletableFuture.supplyAsync(task) without giving a pool, the task runs on the common pool. 
+That is a shared ForkJoinPool that the JVM creates once for the whole application (ForkJoinPool.commonPool()). 
+Parallel streams use the same pool. Its size is roughly cores minus 1. Its threads are daemon threads, so they don't keep the JVM alive.
+We never create it or shut it down.The common pool is small and shared by the whole application. 
+If we run blocking I/O tasks (DB or HTTP calls) on it, a few slow calls can occupy all its threads, and everything 
+else using it (other CompletableFutures, parallel streams) gets stuck. 
+So the usual advice is: use the default only for short CPU work, and pass your own pool for blocking work.
 ------------------------------------------------------------------------------------------
 
 ## JVM internals and performance
