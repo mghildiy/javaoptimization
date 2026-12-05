@@ -114,12 +114,6 @@ TODO:
 ArrayList vs LinkedList, LinkedHashMap as LRU, TreeMap, PriorityQueue, ArrayDeque, CopyOnWriteArrayList, fail-fast vs weakly consistent iterators (partly covered), 
 immutable collections, sequenced collections
 
-## Java Memory Model (volatile, happens-before)
-## Thread pools and ExecutorService
-## synchronized vs ReentrantLock
-
-## Concurrency and Multithreading
-
 ### Why multithreading
 
 CPU-bound work: split across cores, so things truly run in parallel.
@@ -473,7 +467,7 @@ watch throughput, latency (p99), CPU and queue size, and adjust.
 Too small: CPU is low, the queue keeps growing, latency rises.
 Too large: CPU is high with lots of context switching, memory is high, and downstream services are overloaded.
 
-#### Name youe threads
+#### Name your threads
 
 Pool threads are named pool-1-thread-1 by default, which is useless in a thread dump. Give them meaningful names with a ThreadFactory:
 
@@ -490,9 +484,74 @@ return t;
 For I/O-bound work, virtual threads remove the need to size the pool at all, because you can create one per task. The limit moves to the downstream resource (for example, DB connections).
 With virtual threads based executor service, limit the number of tasks based on limitations of other parts. Something like semaphore cna be used for this.
 
-#### CompletableFuture
+#### Future and submit()
 
-Why it exists: Future.get() blocks. If we need the result of task A to start task B, we must wait in get(), which holds a thread idle. 
+execute(Runnable): task returns nothing. submit(Callable) returns a Future, a handle to a result that may not be ready yet.
+Callable.call() returns a value and may throw checked exceptions. Runnable.run() returns nothing.
+future.get() blocks until done (WAITING, no CPU). It is interruptible. get(timeout, unit) throws TimeoutException. isDone() does not block.
+If the task throws, get() throws ExecutionException with the original exception as cause.
+Submit all tasks first, then collect. Calling pool.submit(task).get() inside the loop makes the tasks run one after another.
+invokeAll(tasks) submits all and waits for all. get() in list order means a slow first task delays reading faster ones (ExecutorCompletionService or CompletableFuture avoid this).
+future.get() says "this task finished". It says nothing about the pool. Workers stay alive, so shutdown() is still needed.
+
+Two different threads can be interrupted:
+- The waiter (e.g. main inside get()): interrupt means "stop waiting". The task keeps running.
+- The worker running the task: future.cancel(true) or shutdownNow() interrupt it, "stop working".
+
+#### Demo programs done
+
+- FixedPoolBasics: 8 tasks on 3 reused workers.
+- SingleResultWithFuture: submit a Callable, get() the result.
+- ParallelSumWithFutures: submit all first, then collect (about 2 s instead of 5 s).
+- BoundedPoolOverload: core 2, max 4, queue 3. Tasks 1-2 new workers, 3-5 queue, 6-7 extra workers, 8-10 rejected.
+- ScheduledTasksDemo: schedule, scheduleAtFixedRate, cancel.
+- ShutdownNowDemo: sleeping tasks get interrupted, queued tasks are dropped.
+- ProductPageAggregator: thenCombine and allOf.
+
+#### Scheduled executor
+
+ScheduledExecutorService from Executors.newScheduledThreadPool(n). The object behind it is ScheduledThreadPoolExecutor (a subclass of ThreadPoolExecutor).
+- schedule(task, delay, unit): run once.
+- scheduleAtFixedRate(task, initialDelay, period, unit): start times are fixed. If a run is longer than the period, the next starts late. Runs never overlap.
+- scheduleWithFixedDelay(...): delay counted from the end of one run to the start of the next.
+  Pitfall: an uncaught exception in a repeating task silently stops its schedule. Wrap the body in try/catch and log.
+  cancel(false) stops future runs without interrupting a run in progress.
+  Uses: cleanup, cache refresh, heartbeats, metrics, delayed retry, timeouts, delayed actions.
+  Limits: runs inside one JVM (5 instances means 5 runs), schedules are lost on restart. For cluster-wide or cron-style jobs use Quartz, ShedLock or a Kubernetes CronJob.
+  Cache stampede (thundering herd): refresh-ahead for hot keys (about 80% of TTL), random jitter on TTL, keep stale value if refresh fails, request coalescing (computeIfAbsent), Caffeine refreshAfterWrite, a lock in Redis.
+
+#### Shutdown
+
+- shutdown(): no new tasks accepted (rejection policy applies). Running tasks continue. Queued tasks still run. It interrupts only idle workers, just to wake them. Workers exit when the pool is shut down AND the queue is empty. It does not block.
+- awaitTermination(timeout): blocks the caller only. A short timeout does nothing to the pool. It just returns false.
+- shutdownNow(): removes queued tasks (returned as a List<Runnable>) and interrupts all workers. It is a request, not a kill. A task in a CPU loop that never checks the flag keeps running.
+- Standard pattern: shutdown(), awaitTermination(10 s), if false then shutdownNow(), awaitTermination again, log if still not terminated. On InterruptedException call shutdownNow() and restore the flag.
+- Use shutdown() by default. Use shutdownNow() when the graceful wait timed out, on urgent stop (e.g. SIGTERM grace period), or when results are no longer needed.
+- close() (Java 19+, ExecutorService is AutoCloseable): shutdown() plus wait forever. If interrupted while waiting it calls shutdownNow(). Use try-with-resources, but remember it has no timeout.
+- Pool workers are non-daemon by default, so the JVM stays alive until they end. Forgetting shutdown() means the program never exits. If get() throws before shutdown() is reached, the same hang happens, so put shutdown() in finally.
+- Daemon workers need a ThreadFactory with setDaemon(true). Tasks may then be cut off at exit.
+- Main ending does not end the JVM. The JVM exits when no non-daemon threads remain.
+- Task order: queued tasks are picked in FIFO order, but start order across running workers and finish order are not guaranteed. newSingleThreadExecutor guarantees order.
+
+#### Sizing: extra points
+
+- Pool size is the minimum of: formula, DB connection pool, memory, downstream concurrency limit. It is a ceiling, then load test.
+- Separate pools by bottleneck and importance (bulkhead). For CPU-bound work start with one pool. If you split, divide the cores, don't multiply them.
+- Signs one workload hurts another: queue wait time (start minus submit), p99 of short tasks spiking, queue size and active count, thread dumps, correlation with a specific job. Measure per task type (Micrometer), then split.
+- With virtual threads you limit the resource, not the threads (Semaphore per downstream service). CPU-bound work, scheduling and pinning cases still need real pools.
+
+#### Exceptions across threads
+
+An exception travels up the stack of the thread that threw it. A worker has no caller, so a failure must be stored somewhere or it vanishes.
+- Plain Thread and execute(): uncaught handler prints to stderr. The pool replaces the dead worker.
+- submit(): stored in the Future, silent until get() is called. Classic bug: tasks failing with no log.
+- CompletableFuture: stored in the CF and passed down the chain. Silent unless handled or joined.
+- Rules: always get() or log inside tasks, end CF chains with exceptionally/handle, try/catch in repeating scheduled tasks.
+- Other problems: siblings keep running when one fails, and children can outlive a failed parent. Structured concurrency fixes both by tying subtasks to a scope (to be covered after virtual threads).
+
+#### CompletableFuture (cf): details
+
+Why it exists: Future.get() blocks. If we need the result of task A to start task B, we must wait in get(), which holds a thread idle.
 CompletableFuture lets us say "when A finishes, do B with its result" without blocking a thread in between.
 Its idea in one line: we describe a chain of steps, and each step runs when the previous one completes.
 
@@ -504,14 +563,56 @@ Step by step:
 - Error handling: exceptionally, handle
 - Which thread runs each step, and which pool (a common trap)
 
-If we call CompletableFuture.supplyAsync(task) without giving a pool, the task runs on the common pool. 
-That is a shared ForkJoinPool that the JVM creates once for the whole application (ForkJoinPool.commonPool()). 
+If we call CompletableFuture.supplyAsync(task) without giving a pool, the task runs on the common pool.
+That is a shared ForkJoinPool that the JVM creates once for the whole application (ForkJoinPool.commonPool()).
 Parallel streams use the same pool. Its size is roughly cores minus 1. Its threads are daemon threads, so they don't keep the JVM alive.
-We never create it or shut it down.The common pool is small and shared by the whole application. 
-If we run blocking I/O tasks (DB or HTTP calls) on it, a few slow calls can occupy all its threads, and everything 
-else using it (other CompletableFutures, parallel streams) gets stuck. 
+We never create it or shut it down.The common pool is small and shared by the whole application.
+If we run blocking I/O tasks (DB or HTTP calls) on it, a few slow calls can occupy all its threads, and everything
+else using it (other CompletableFutures, parallel streams) gets stuck.
 So the usual advice is: use the default only for short CPU work, and pass your own pool for blocking work.
+
+- Async means the work runs on another thread and the caller does not wait.
+- supplyAsync(Supplier) returns a value. runAsync(Runnable) returns nothing. Without a pool argument they use the common pool.
+- Supplier instead of Callable: Supplier cannot throw checked exceptions. It fits the Java 8 functional API, and failures travel inside the CF, so wrap checked exceptions in unchecked ones.
+- get() vs join(): get() throws checked InterruptedException and ExecutionException and reacts to interrupt. join() throws unchecked CompletionException (works inside lambdas and streams) but ignores interrupts.
+- Blocking is optional. The real benefit is not blocking a thread: chain the final step (thenAccept) or return the CF to the framework. With virtual threads, plain blocking code is often just as good.
+
+Chaining:
+- thenApply(fn): transform the result (like map).
+- thenAccept(consumer): use the result, returns CF<Void>.
+- thenRun(runnable): do something after.
+- thenCompose(fn): next step returns a CF (like flatMap). Use it for dependent calls.
+
+Combining:
+- thenCombine(other, fn): wait for both, combine. The tasks already run in parallel when started. thenCombine only controls when combining happens.
+- allOf(cfs...): completes when all are done, returns CF<Void>. Read results with join() afterwards (no wait).
+  Use CF when there is composition (A and B in parallel, then C needs both). For "run N tasks and collect", invokeAll or Futures are simpler.
+
+Error handling:
+- A failed CF skips later steps until something handles it.
+- exceptionally(fn): recover with a fallback value, runs only on failure.
+- handle((v, ex) -> ...): always runs, returns a new value.
+- whenComplete((v, ex) -> ...): observe only. The lambda returns nothing, but the method passes the same value or the same failure on. A failure stays a failure, and get() throws instead of hanging.
+- If the lambda in whenComplete throws: a successful CF becomes failed. If the CF had already failed, the original exception is kept and the new one is added as suppressed.
+- Returning null from exceptionally counts as a value. Prefer a meaningful fallback.
+- ex may be wrapped in CompletionException when it passed through steps. Unwrap with getCause().
+- Timeouts (Java 9+): orTimeout(), completeOnTimeout(). They stop the CF from waiting, not the task.
+- Graceful degradation: give optional dependencies (reviews) their own fallback, keep critical ones (price) fatal.
+
+Which thread runs a step:
+- Plain thenApply: runs on the thread that completes the previous step, or on the caller if it was already complete. NOT guaranteed. When main waits in join() on the same CF it can end up running the step itself (observed: B ran on main).
+- thenApplyAsync(fn): submitted to the common pool.
+- thenApplyAsync(fn, yourPool): the only deterministic form. Pass the pool every time, otherwise work silently moves to the common pool.
+- Attaching a step to an already completed CF runs it immediately on the caller.
+- To control timing in demos, use a CountDownLatch instead of sleep.
+
+### Still to cover
+
+Virtual threads, structured concurrency and scoped values, Java Memory Model in more depth, synchronizers (CountDownLatch, CyclicBarrier, Semaphore, Phaser), ForkJoinPool, Collections TODO list, JVM internals, I/O, design, frameworks, modern Java features, architecture and behavioral prep.
 ------------------------------------------------------------------------------------------
+## TODOs
+
+### Some discussion on latest new features like structured concurrency, compact headers, value objects, any other etc
 
 ## JVM internals and performance
 memory areas, class loading, bytecode and JIT, garbage collectors (G1, ZGC), container settings, diagnostics (JFR, jcmd, heap dumps, thread dumps), object layout
