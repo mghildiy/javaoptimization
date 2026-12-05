@@ -1,4 +1,4 @@
-package com.cypherlabs.prep.multithreading.executorservice;
+package com.cypherlabs.prep.multithreading.executorservice.completablefuture;
 
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
