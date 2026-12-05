@@ -606,28 +606,160 @@ Which thread runs a step:
 - Attaching a step to an already completed CF runs it immediately on the caller.
 - To control timing in demos, use a CountDownLatch instead of sleep.
 
-### Still to cover
+#### Virtual threads: the idea
 
-Virtual threads, structured concurrency and scoped values, Java Memory Model in more depth, synchronizers (CountDownLatch, CyclicBarrier, Semaphore, Phaser), ForkJoinPool, Collections TODO list, JVM internals, I/O, design, frameworks, modern Java features, architecture and behavioral prep.
+The problem they solve. A platform thread is a thin wrapper over an OS thread, with a ~1 MB stack reserved and OS-scheduled. 
+For I/O-bound work, the thread spends most of its life WAITING, doing nothing but still costing memory. 
+Sizing formula (cores × (1 + wait/compute)) exists because threads are expensive, so we cap them. That forces a choice between 
+simple blocking code with limited scale, or async code (CompletableFuture chains) that scales but is hard to write, debug and read.
+
+The virtual thread answer: Make threads so cheap that we create one per task and write plain blocking code. 
+A virtual thread is a Thread object managed by the JVM, not the OS. Its stack lives on the heap, starts at a few hundred bytes, 
+and grows as needed. We can have millions of VTs. Also, waiting large number of VTs are no burden on OS as VT is just a java object in heap,
+while platform threads have ot be tracked and scehduled, putting lots of burden on OS.
+
+How it works:
+- Virtual threads run on a small set of carrier threads, which are ordinary platform threads in a dedicated ForkJoinPool. The default size is the number of cores.
+- Mount: the scheduler puts a virtual thread on a carrier, and it runs.
+- Unmount: when it hits a blocking operation (socket read, sleep, BlockingQueue.take, lock() on ReentrantLock), the JVM copies its stack to the heap and frees the carrier. The carrier picks up another virtual thread.
+- When the I/O completes, the virtual thread is scheduled again, possibly on a different carrier.
+- The blocking call is turned into non-blocking machinery under the hood (the JDK's I/O classes were reworked for this). Your code still looks blocking, but no OS thread sits idle.
+
+So it is the same trick as async code (don't hold a thread while waiting), but the JVM does it for you, and stack traces and debuggers still make sense.
+
+Creating VTs:
+```
+Thread.startVirtualThread(runnable);
+
+Thread t = Thread.ofVirtual().name("worker-", 0).start(runnable);
+
+try (ExecutorService ex = Executors.newVirtualThreadPerTaskExecutor()) {
+    for (int i = 0; i < 10_000; i++) {
+        ex.submit(() -> callRemoteService());
+    }
+}
+```
+
+##### Rules that change
+- Never pool virtual threads. Pools exist to share expensive threads. These are cheap, so a pool just adds a bottleneck. One thread per task, and let it die.
+- Limit the resource, not the threads. 10,000 virtual threads hitting a DB with 20 connections will just queue for connections. Use a Semaphore per downstream (as your notes say), or a bounded connection pool.
+- They don't make CPU-bound work faster. With only N cores, N threads already saturate them. Use real pools or ForkJoinPool for that.
+- They improve throughput, not latency. A single request is not faster. You can handle far more concurrent waiting requests.
+- Daemon always. Virtual threads are always daemon threads, so they don't keep the JVM alive.
+
+##### Pinning (the main pitfall)
+
+A virtual thread is pinned when it can't unmount while blocked, so it holds its carrier hostage. 
+With few carriers, a handful of pinned threads can stall everything.
+- Before JDK 24: blocking inside a synchronized block pinned the thread. The usual workaround was switching to ReentrantLock.
+- JDK 24+ (JEP 491): synchronized no longer pins. This is largely solved on current JDKs.
+- Still pins: blocking while a native method or foreign function (FFM) frame is on the stack.
+- Diagnose with JFR's jdk.VirtualThreadPinned event.
+
+### ThreadLocal
+
+- Each thread gets its own independent copy of a variable. No sharing, so no locking needed.
+- set(), get(), remove(). withInitial(() -> ...) gives a default value.
+
+```
+static final ThreadLocal<String> TRACE_ID = new ThreadLocal<>();
+....
+....
+TRACE_ID.set("abc-123");
+String id = TRACE_ID.get();   // only this thread sees it
+TRACE_ID.remove();            // always clean up, in finally
+```
+
+How it works: the value is not stored in the ThreadLocal object. Each Thread holds its own map, and the ThreadLocal is just the key.
+
+Typical uses: request context (user ID, trace ID, MDC logging), per-thread non-thread-safe objects (old SimpleDateFormat), Spring's transaction and security context.
+
+The big pitfall: with thread pools, threads are reused. If we don't remove(), the next task on that worker sees the previous task's data (a data leak between users) and the value is never freed (a memory leak). Always try { set } finally { remove }.
+
+
+### Semaphores
+
+```
+Semaphore sem = new Semaphore(30);   // we want only 30 threads to access payment API
+....
+....
+sem.acquire();          // take a permit, waits if none left (interruptible)
+try {
+callPaymentApi();
+} finally {
+sem.release();      // always return it
+}
+```
+
+- What it is: a counter of permits. acquire() takes one (waits if none), release() returns one.
+- Purpose: limit how many threads use a resource at once, to protect a downstream (API, DB pool). Payment API example: 5,000 VTs exist, only 30 call it.
+- Not a lock: no owner, up to N threads inside. It doesn't protect shared data, so you still need locks or atomics for that.
+- 30 is only the starting count, not an enforced cap. release() just does +1, so extra releases push it above 30 silently.
+- Why no check: permits aren't tied to threads, so one thread can release what another acquired. That enables signaling (new Semaphore(0), producer releases, consumer acquires). Cost: buggy releases go unnoticed.
+- Pattern: acquire() before try, release() in finally. If acquire() is inside try and gets interrupted, finally releases a permit never taken.
+- Other methods: tryAcquire() / tryAcquire(timeout) give up instead of waiting; new Semaphore(n, true) is fair (FIFO) but slower.
+
+### CountDownLatch
+
+Wait until N things have happened, like for some services to start before server traffic is accepted:
+```
+CountDownLatch done = new CountDownLatch(3);
+
+for (int i = 0; i < 3; i++) {
+   pool.submit(() -> {
+      try {
+          doWork();
+      } finally {
+          done.countDown();   // always, even on failure
+      }
+   });
+}
+
+done.await();   // main waits here until all 3 have counted down
+```
+Make workers start at once, like for tests and benchmarking:
+```
+CountDownLatch start = new CountDownLatch(1);   // "waiting for 1 signal"
+
+// 3 workers
+pool.submit(() -> {
+   start.await();      // each worker waits here
+   doWork();
+});
+
+// main thread
+start.countDown();      // 1 → 0, all 3 workers are released at once
+```
+
+- Created with a count: new CountDownLatch(N).
+- countDown() decrements the count (never blocks).
+- await() blocks until the count hits 0. await(timeout, unit) gives up after a time.
+- One-shot: once at 0, it stays 0. It can't be reset or reused.
+
+### Scoped value
+### Structured concurrency
+
+## Framework layer
+
+
 ------------------------------------------------------------------------------------------
 ## TODOs
 
-### Some discussion on latest new features like structured concurrency, compact headers, value objects, any other etc
+- Collections TODO: ArrayList vs LinkedList, LinkedHashMap as LRU, TreeMap, PriorityQueue, ArrayDeque, CopyOnWriteArrayList, fail-fast vs weakly consistent iterators, immutable collections
+- Language fundamentals: string pool, autoboxing, pass-by-value, initialization order, generics and type erasure, etc.
+- JVM internals, perf: memory areas, GC, class loading, JIT, container settings, diagnostics (JFR, jcmd, heap dumps, thread dumps), object layout
+- Modern Java features: records, sealed types, pattern matching
+- SQL
+- Framework layer: Spring (IoC, proxies, @Transactional), Spring Boot, Hibernate/JPA, JDBC and transactions, Maven/Gradle
+- Java I/O and networking: NIO, serialization, HttpClient
+- Design and craftsmanship: SOLID, design patterns, HLD/LLD, API design, backward compatibility, testing
+- Value objects(Vallahala)
+- Stream Gatherers
 
-## JVM internals and performance
-memory areas, class loading, bytecode and JIT, garbage collectors (G1, ZGC), container settings, diagnostics (JFR, jcmd, heap dumps, thread dumps), object layout
-
-## Java I/O and networking: NIO, serialization, HttpClient
-
-## Design and craftsmanship: SOLID, design patterns, API design, backward compatibility, testing
-
-## Framework layer: Spring (IoC, proxies, @Transactional), Spring Boot, Hibernate/JPA, JDBC and transactions, Maven/Gradle
 
 ## Modern Java
 ### Records, sealed types, pattern matching
 ### Virtual threads
-### Structured concurrency and scoped values
-### Stream Gatherers
 ### Foreign Function & Memory API
 ### Class-File API
 ### AOT cache, CDS, Leyden
@@ -645,4 +777,3 @@ memory areas, class loading, bytecode and JIT, garbage collectors (G1, ZGC), con
 ### event-driven design
 ### resilience
 ### data and caching
-### observability
